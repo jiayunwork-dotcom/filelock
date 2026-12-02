@@ -6,6 +6,13 @@ v3.20.0 (unreleased)
   :class:`AsyncSoftFileLock <filelock.AsyncSoftFileLock>`. When enabled the lock is reentrant only for the asyncio
   task that acquired it, so other tasks sharing the same instance wait their turn instead of being let in as if the
   acquisition were a nested one.
+- Add ``recover_abandoned=True`` to :class:`SoftFileLock <filelock.SoftFileLock>` for Linux hosts sharing a PID
+  namespace and a local filesystem. The lock file now carries a holder identity record (PID, process start time, boot
+  id and a generation token); a contender takes over a crashed holder's lock only after confirming the original
+  process is gone (including a recycled PID), while empty legacy files, corrupt or unidentifiable records stay
+  locked. Takeover and release are generation-safe under concurrent contenders, forked children start from an empty
+  per-process state, and singleton instances reject a differing recovery flag with ``ValueError``. The flag defaults
+  to ``False`` so the classic soft-lock behavior is unchanged.
 
 v3.12.0 (2023-04-18)
 --------------------

@@ -73,6 +73,14 @@ class FileLockContext:
     #: The lock counter is used for implementing the nested locking mechanism.
     lock_counter: int = 0  # When the lock is acquired is increased and the lock is only released, when this value is 0
 
+    #: PID of the process that acquired the lock represented by this context. It lets a forked child notice that the
+    #: state it inherited belongs to its parent and must not be treated as its own acquisition.
+    owner_pid: int | None = None
+
+    #: Unique token of the current lock generation, used by recoverable soft locks to avoid removing a lock that a
+    #: later acquisition published.
+    owner_token: str | None = None
+
 
 class ThreadLocalFileContext(FileLockContext, local):
     """A thread local version of the ``FileLockContext`` class."""
@@ -98,6 +106,10 @@ class FileLockMeta(ABCMeta):
                     "timeout": (timeout, instance.timeout),
                     "mode": (mode, instance.mode),
                     "blocking": (blocking, instance.blocking),
+                    "recover_abandoned": (
+                        kwargs.get("recover_abandoned", False),
+                        getattr(instance, "recover_abandoned", False),
+                    ),
                 }
 
                 non_matching_params = {
@@ -158,6 +170,7 @@ class BaseFileLock(contextlib.ContextDecorator, metaclass=FileLockMeta):
         *,
         blocking: bool = True,
         is_singleton: bool = False,
+        recover_abandoned: bool = False,
     ) -> None:
         """
         Create a new lock object.
@@ -173,10 +186,15 @@ class BaseFileLock(contextlib.ContextDecorator, metaclass=FileLockMeta):
         :param is_singleton: If this is set to ``True`` then only one instance of this class will be created \
             per lock file. This is useful if you want to use the lock object for reentrant locking without needing \
             to pass the same object around.
+        :param recover_abandoned: Only used by :class:`SoftFileLock` on Linux. When ``True`` the lock file records \
+            the identity of its holder and an abandoned lock left by a process that exited is taken over only after \
+            the original holder (including a recycled PID) is confirmed gone. Other systems raise ``ValueError`` \
+            when the lock is opened. Defaults to ``False`` to keep the classic existence-watching soft lock.
 
         """
         self._is_thread_local = thread_local
         self._is_singleton = is_singleton
+        self._recover_abandoned = recover_abandoned
 
         # Create the context. Note that external code should not work with the context directly and should instead use
         # properties of this class.
@@ -196,6 +214,34 @@ class BaseFileLock(contextlib.ContextDecorator, metaclass=FileLockMeta):
     def is_singleton(self) -> bool:
         """:return: a flag indicating if this lock is singleton or not"""
         return self._is_singleton
+
+    @property
+    def recover_abandoned(self) -> bool:
+        """:return: whether an abandoned soft lock may be recovered after the holder exits"""
+        return getattr(self, "_recover_abandoned", False)
+
+    def _reset_if_forked(self) -> None:
+        """
+        Forget lock state that a child process inherited from its parent after ``fork``.
+
+        A forked child receives a copy of the parent's context (counter, file descriptor and owner). The child has
+        not acquired the lock through this instance itself, so the inherited state is discarded on first use in the
+        child. The parent's own state is unaffected because fork gives the child a copy-on-write memory image and
+        duplicated file descriptors. Locks that do not track an owner PID (the classic backends) are left untouched so
+        their historical behavior is unchanged.
+        """
+        context = self._context
+        owner_pid = context.owner_pid
+        if owner_pid is None or owner_pid == os.getpid():
+            return
+        fd = context.lock_file_fd
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        context.lock_file_fd = None
+        context.lock_counter = 0
+        context.owner_pid = None
+        context.owner_token = None
 
     @property
     def lock_file(self) -> str:
@@ -261,11 +307,13 @@ class BaseFileLock(contextlib.ContextDecorator, metaclass=FileLockMeta):
 
             This was previously a method and is now a property.
         """
+        self._reset_if_forked()
         return self._context.lock_file_fd is not None
 
     @property
     def lock_counter(self) -> int:
         """:return: The number of times this lock has been acquired (but not yet released)."""
+        self._reset_if_forked()
         return self._context.lock_counter
 
     def acquire(
@@ -307,6 +355,9 @@ class BaseFileLock(contextlib.ContextDecorator, metaclass=FileLockMeta):
             so that it can be used in a with statement without side effects.
 
         """
+        # A forked child must start from the state of its own acquisitions, not the parent's inherited counter.
+        self._reset_if_forked()
+
         # Use the default timeout, if no timeout is provided.
         if timeout is None:
             timeout = self._context.timeout
@@ -355,6 +406,7 @@ class BaseFileLock(contextlib.ContextDecorator, metaclass=FileLockMeta):
         :param force: If true, the lock counter is ignored and the lock is released in every case/
 
         """
+        self._reset_if_forked()
         if self.is_locked:
             self._context.lock_counter -= 1
 

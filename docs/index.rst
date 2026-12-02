@@ -188,6 +188,52 @@ The :class:`SoftFileLock <filelock.SoftFileLock>` only watches the existence of 
 portable, but also more prone to dead locks if the application crashes. You can simply delete the lock file in such
 cases.
 
+Recovering abandoned soft locks
+-------------------------------
+
+The classic :class:`SoftFileLock <filelock.SoftFileLock>` never removes the lock file when a process is killed with
+``SIGKILL`` or crashes, so every later acquisition keeps waiting on the file left on disk. Pass
+``recover_abandoned=True`` to opt into a recoverable soft lock for the case where all participants run on the same
+Linux host and in the same PID namespace and use a local filesystem:
+
+.. code-block:: python
+
+    from filelock import SoftFileLock, Timeout
+
+    lock = SoftFileLock("high_ground.txt.lock", recover_abandoned=True)
+
+    try:
+        with lock.acquire(timeout=10):
+            with open("high_ground.txt", "a") as f:
+                f.write("I was the chosen one.")
+    except Timeout:
+        print("Another writer is still alive, or the lock record cannot be trusted.")
+
+When the lock is acquired in this mode the lock file contains an identity record (holder PID, the process start time
+from ``/proc/<pid>/stat``, the boot id and a unique generation token). A later contender takes over an abandoned
+lock only after it can confirm the original holder has exited: the PID no longer exists, the process is a reaped
+zombie, or the PID has been recycled by a different process (the recorded start time no longer matches). A machine
+reboot also invalidates the record. The takeover is atomic and serialized between contenders, and a release only
+removes the lock file when its record still carries the releasing generation's token, so a late cleanup can never
+delete a lock that a later process acquired.
+
+Occupancy that cannot be attributed to a confirmed-dead holder keeps the lock occupied: this includes the zero-byte
+files left by the classic :class:`SoftFileLock <filelock.SoftFileLock>`, truncated or corrupt records and unknown
+formats. Such a lock is intentionally not removed automatically; delete the file manually after inspecting it.
+
+The recovery mode is mutually exclusive with the classic soft lock on the same path: a classic lock holds a zero-byte
+file that the recovery mode treats as unidentifiable occupancy, while a recovery record blocks the classic
+create-if-absent open. ``acquire(blocking=False)`` and ``timeout=0`` still make exactly one attempt and raise
+:class:`Timeout <filelock.Timeout>` when the lock is busy; blocking calls keep the usual timeout and polling rules.
+The lock remains reentrant on the same instance. After ``fork`` a child sees the inherited object as unlocked with a
+zero counter and must contend for the lock itself; a forked child that stays alive does not prevent recovery after the
+original holder exits, because the record identifies the original holder by PID and start time.
+
+Using ``is_singleton=True`` for the same path caches one instance per class; creating a singleton with a different
+``recover_abandoned`` value raises :class:`ValueError`, just like the other constructor arguments. On any platform
+other than Linux, opening a recovery-mode lock (calling :meth:`acquire <filelock.BaseFileLock.acquire>`) raises
+:class:`ValueError`.
+
 Asyncio support
 ---------------
 
