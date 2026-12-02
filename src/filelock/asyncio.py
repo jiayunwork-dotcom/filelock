@@ -7,7 +7,8 @@ import contextlib
 import logging
 import os
 import time
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 from inspect import iscoroutinefunction
 from threading import local
 from typing import TYPE_CHECKING, Any, Callable, NoReturn, cast
@@ -30,6 +31,19 @@ if TYPE_CHECKING:
 
 
 _LOGGER = logging.getLogger("filelock")
+
+#: Sentinel used as the owner identity when the lock is used outside of an asyncio task.
+_NOT_A_TASK = object()
+
+
+@dataclass(eq=False)
+class _TaskWaiter:
+    """A task waiting for its turn to attempt to acquire the backend lock."""
+
+    #: The task (or :data:`_NOT_A_TASK`) that is waiting.
+    task: object
+    #: Signalled whenever the lock state changes and the waiter should re-check.
+    event: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 @dataclass
@@ -81,9 +95,16 @@ class AsyncFileLockMeta(FileLockMeta):
         loop: asyncio.AbstractEventLoop | None = None,
         run_in_executor: bool = True,
         executor: futures.Executor | None = None,
+        task_owned: bool = False,
     ) -> BaseAsyncFileLock:
         if thread_local and run_in_executor:
             msg = "run_in_executor is not supported when thread_local is True"
+            raise ValueError(msg)
+        if task_owned and thread_local:
+            msg = "thread_local is not supported when task_owned is True"
+            raise ValueError(msg)
+        if task_owned and is_singleton:
+            msg = "is_singleton is not supported when task_owned is True"
             raise ValueError(msg)
         instance = super().__call__(
             lock_file=lock_file,
@@ -95,6 +116,7 @@ class AsyncFileLockMeta(FileLockMeta):
             loop=loop,
             run_in_executor=run_in_executor,
             executor=executor,
+            task_owned=task_owned,
         )
         return cast("BaseAsyncFileLock", instance)
 
@@ -114,6 +136,7 @@ class BaseAsyncFileLock(BaseFileLock, metaclass=AsyncFileLockMeta):
         loop: asyncio.AbstractEventLoop | None = None,
         run_in_executor: bool = True,
         executor: futures.Executor | None = None,
+        task_owned: bool = False,
     ) -> None:
         """
         Create a new lock object.
@@ -132,10 +155,18 @@ class BaseAsyncFileLock(BaseFileLock, metaclass=AsyncFileLockMeta):
         :param loop: The event loop to use. If not specified, the running event loop will be used.
         :param run_in_executor: If this is set to ``True`` then the lock will be acquired in an executor.
         :param executor: The executor to use. If not specified, the default executor will be used.
+        :param task_owned: If this is set to ``True`` then the lock is reentrant only within the asyncio task that \
+            acquired it, instead of across every user of this instance. Other tasks running on the same event loop \
+            have to wait until the owning task releases the lock. Cannot be combined with ``thread_local`` or \
+            ``is_singleton``.
 
+        .. versionchanged:: 3.20.0
+
+            Added the ``task_owned`` parameter.
         """
         self._is_thread_local = thread_local
         self._is_singleton = is_singleton
+        self._is_task_owned = task_owned
 
         # Create the context. Note that external code should not work with the context directly and should instead use
         # properties of this class.
@@ -151,6 +182,8 @@ class BaseAsyncFileLock(BaseFileLock, metaclass=AsyncFileLockMeta):
         self._context: AsyncFileLockContext = (AsyncThreadLocalFileContext if thread_local else AsyncFileLockContext)(
             **kwargs
         )
+        if task_owned:
+            self._init_task_owned()
 
     @property
     def run_in_executor(self) -> bool:
@@ -177,6 +210,278 @@ class BaseAsyncFileLock(BaseFileLock, metaclass=AsyncFileLockMeta):
     def loop(self) -> asyncio.AbstractEventLoop | None:
         """::return: the event loop."""
         return self._context.loop
+
+    @property
+    def task_owned(self) -> bool:
+        """::return: whether the lock is reentrant per asyncio task rather than per instance."""
+        return self._is_task_owned
+
+    @property
+    def is_locked(self) -> bool:
+        """:return: whether the lock currently has a holder."""
+        if self._is_task_owned:
+            return getattr(self, "_owner", None) is not None
+        return self._context.lock_file_fd is not None
+
+    @property
+    def lock_counter(self) -> int:
+        """:return: the number of successful acquisitions made by the current holder."""
+        if self._is_task_owned:
+            return getattr(self, "_owner_counter", 0) if getattr(self, "_owner", None) is not None else 0
+        return self._context.lock_counter
+
+    def _init_task_owned(self) -> None:
+        """Set up the per-task ownership state (only used when ``task_owned=True``)."""
+        #: The task that currently holds the backend lock, ``None`` when nobody holds it.
+        self._owner: object | None = None
+        #: Number of successful acquisitions made by :attr:`_owner`.
+        self._owner_counter = 0
+        #: Tasks queued for their next acquisition attempt, in arrival order.
+        self._task_waiters: deque[_TaskWaiter] = deque()
+        #: Whether a backend acquisition or release is currently in progress. While set, no other task may take
+        #: ownership; this covers e.g. an executor acquire that outlives a cancelled waiter.
+        self._busy = False
+        #: Strong references to background tasks so they cannot be garbage collected while running.
+        self._background: set[asyncio.Task[None]] = set()
+        #: The event loop this lock is bound to once first used (task owned locks only support one loop).
+        self._bound_loop: asyncio.AbstractEventLoop | None = None
+
+    def _bind_loop(self) -> asyncio.AbstractEventLoop:
+        """
+        Bind the lock to the running event loop on first use and reject use from any other loop.
+
+        :return: the event loop this lock is bound to
+        :raises RuntimeError: if the lock is used from a different event loop than it was first used from
+
+        """
+        loop = self.loop or asyncio.get_running_loop()
+        if self._bound_loop is None:
+            self._bound_loop = loop
+        elif self._bound_loop is not loop:
+            msg = f"The task owned file lock '{self.lock_file}' cannot be used from a different event loop"
+            raise RuntimeError(msg)
+        return loop
+
+    @staticmethod
+    def _current_owner() -> object:
+        """::return: the identity of the calling task, or a shared sentinel when not in a task."""
+        return asyncio.current_task() or _NOT_A_TASK
+
+    def _notify_task_waiters(self) -> None:
+        """Wake every queued task so it can re-check whether it is its turn."""
+        for waiter in self._task_waiters:
+            waiter.event.set()
+
+    def _discard_waiter(self, waiter: _TaskWaiter) -> None:
+        """Remove a waiter from the queue and let the others know the state changed."""
+        with contextlib.suppress(ValueError):
+            self._task_waiters.remove(waiter)
+        self._notify_task_waiters()
+
+    def _track(self, task: asyncio.Task[None]) -> None:
+        """Keep a strong reference to a background task until it finishes and consume its exception."""
+        self._background.add(task)
+
+        def _done(done: asyncio.Task[None]) -> None:
+            self._background.discard(done)
+            with contextlib.suppress(BaseException):
+                done.exception()
+
+        task.add_done_callback(_done)
+
+    async def _attempt_backend_acquire(self, deadline: float | None) -> bool:
+        """
+        Attempt to take the backend lock on behalf of the current task.
+
+        :param deadline: when the caller must stop waiting, or ``None`` to wait as long as needed
+        :return: whether this attempt actually obtained the backend lock
+
+        """
+        self._busy = True
+        loop = self._bind_loop()
+        if iscoroutinefunction(self._acquire):
+            future: asyncio.Future[Any] = asyncio.ensure_future(self._acquire())
+        elif self.run_in_executor:
+            future = asyncio.wrap_future(loop.run_in_executor(self.executor, self._acquire))
+        else:
+            # A synchronous call that never suspends, so it cannot be interrupted halfway through.
+            try:
+                self._acquire()
+            finally:
+                self._busy = False
+                self._notify_task_waiters()
+            return self._context.lock_file_fd is not None
+
+        try:
+            if deadline is None:
+                await asyncio.shield(future)
+            else:
+                remaining = max(0.0, deadline - time.perf_counter())
+                try:
+                    await asyncio.wait_for(asyncio.shield(future), remaining)
+                except asyncio.TimeoutError:
+                    # The acquire is still running; hand back whatever it produces and report failure.
+                    self._schedule_late_backend_release(future)
+                    return False
+        except asyncio.CancelledError:
+            # The executor may still take the lock after we were cancelled; make sure it is handed back.
+            self._schedule_late_backend_release(future)
+            raise
+        except BaseException:
+            self._busy = False
+            self._notify_task_waiters()
+            raise
+        self._busy = False
+        self._notify_task_waiters()
+        return self._context.lock_file_fd is not None
+
+    def _schedule_late_backend_release(self, future: asyncio.Future[Any]) -> None:
+        """Return a backend lock obtained by an acquire attempt whose requester timed out or was cancelled."""
+
+        async def finish() -> None:
+            with contextlib.suppress(BaseException):
+                await asyncio.shield(future)
+            try:
+                if self._context.lock_file_fd is not None:
+                    await self._run_internal_method(self._release)
+            finally:
+                self._busy = False
+                self._notify_task_waiters()
+
+        self._track(self._bind_loop().create_task(finish()))
+
+    async def _acquire_task_owned(
+        self,
+        timeout: float,
+        poll_interval: float,
+        blocking: bool,  # noqa: FBT001
+    ) -> None:
+        """Acquisition path used when ``task_owned=True``."""
+        owner = self._current_owner()
+        self._bind_loop()
+        lock_id = id(self)
+        lock_filename = self.lock_file
+        one_shot = not blocking or timeout == 0
+        deadline = time.perf_counter() if one_shot else (None if timeout < 0 else time.perf_counter() + timeout)
+
+        waiter: _TaskWaiter | None = None
+        try:
+            while True:
+                if self._owner is owner:
+                    # Reentrant acquisition by the owning task; no backend operation required.
+                    if waiter is not None:
+                        self._discard_waiter(waiter)
+                    _LOGGER.debug("Lock %s re-acquired on %s", lock_id, lock_filename)
+                    self._owner_counter += 1
+                    return
+
+                if waiter is None:
+                    waiter = _TaskWaiter(task=owner)
+                    self._task_waiters.append(waiter)
+
+                at_head = self._owner is None and not self._busy and self._task_waiters[0] is waiter
+                still_in_time = one_shot or deadline is None or time.perf_counter() < deadline
+                if at_head and still_in_time and await self._try_take_backend(owner, waiter, one_shot, deadline):
+                    return
+
+                if one_shot:
+                    _LOGGER.debug("Failed to immediately acquire lock %s on %s", lock_id, lock_filename)
+                    raise Timeout(lock_filename)  # noqa: TRY301
+                if deadline is not None and time.perf_counter() >= deadline:
+                    _LOGGER.debug("Timeout on acquiring lock %s on %s", lock_id, lock_filename)
+                    raise Timeout(lock_filename)  # noqa: TRY301
+
+                msg = "Lock %s not acquired on %s, waiting %s seconds ..."
+                _LOGGER.debug(msg, lock_id, lock_filename, poll_interval)
+                await self._wait_for_turn(waiter, deadline, poll_interval, lock_filename)
+        except BaseException:
+            if waiter is not None:
+                self._discard_waiter(waiter)
+            raise
+
+    async def _try_take_backend(
+        self,
+        owner: object,
+        waiter: _TaskWaiter,
+        one_shot: bool,  # noqa: FBT001
+        deadline: float | None,
+    ) -> bool:
+        """
+        Attempt to take the backend lock and, if successful, become the owner.
+
+        :return: whether the backend lock was obtained
+
+        """
+        _LOGGER.debug("Attempting to acquire lock %s on %s", id(self), self.lock_file)
+        # A one-shot request performs exactly one (non-blocking at the backend) attempt and must not be abandoned
+        # half-way; timed requests may give up on an in-flight attempt at the deadline.
+        if not await self._attempt_backend_acquire(None if one_shot else deadline):
+            return False
+        self._discard_waiter(waiter)
+        self._owner = owner
+        self._owner_counter = 1
+        self._notify_task_waiters()
+        _LOGGER.debug("Lock %s acquired on %s", id(self), self.lock_file)
+        return True
+
+    @staticmethod
+    async def _wait_for_turn(
+        waiter: _TaskWaiter,
+        deadline: float | None,
+        poll_interval: float,
+        lock_filename: str,
+    ) -> None:
+        """Wait for a queue change, a poll interval, or the deadline to elapse."""
+        if deadline is not None:
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                raise Timeout(lock_filename)
+            wait_time = min(poll_interval, remaining)
+        else:
+            wait_time = poll_interval
+        waiter.event.clear()
+        try:
+            await asyncio.wait_for(waiter.event.wait(), wait_time)
+        except asyncio.TimeoutError:
+            if deadline is not None and time.perf_counter() >= deadline:
+                raise Timeout(lock_filename) from None
+
+    async def _release_task_owned(self, force: bool) -> None:  # noqa: FBT001
+        """Release path used when ``task_owned=True``."""
+        self._bind_loop()
+        owner = self._current_owner()
+        if self._owner is not owner:
+            if self._owner is None:
+                # Nothing is held: releasing is a no-op.
+                return
+            msg = f"The file lock '{self.lock_file}' is held by another task and cannot be released from this one."
+            raise RuntimeError(msg)
+
+        if not force:
+            self._owner_counter -= 1
+            if self._owner_counter > 0:
+                return
+
+        # The final level: hand the backend lock back. Once started this must run to completion even if the
+        # calling task is cancelled, and the next waiter must keep waiting until it is done.
+        self._owner = None
+        self._owner_counter = 0
+        self._busy = True
+        release_task = self._bind_loop().create_task(self._release_backend())
+        self._track(release_task)
+        await asyncio.shield(release_task)
+
+    async def _release_backend(self) -> None:
+        """Release the backend lock and unblock the next waiter."""
+        lock_id, lock_filename = id(self), self.lock_file
+        try:
+            if self._context.lock_file_fd is not None:
+                _LOGGER.debug("Attempting to release lock %s on %s", lock_id, lock_filename)
+                await self._run_internal_method(self._release)
+                _LOGGER.debug("Lock %s released on %s", lock_id, lock_filename)
+        finally:
+            self._busy = False
+            self._notify_task_waiters()
 
     async def acquire(  # type: ignore[override]
         self,
@@ -218,6 +523,10 @@ class BaseAsyncFileLock(BaseFileLock, metaclass=AsyncFileLockMeta):
         if blocking is None:
             blocking = self._context.blocking
 
+        if self._is_task_owned:
+            await self._acquire_task_owned(timeout, poll_interval, blocking)
+            return AsyncAcquireReturnProxy(lock=self)
+
         # Increment the number right at the beginning. We can still undo it, if something fails.
         self._context.lock_counter += 1
 
@@ -254,6 +563,10 @@ class BaseAsyncFileLock(BaseFileLock, metaclass=AsyncFileLockMeta):
         :param force: If true, the lock counter is ignored and the lock is released in every case/
 
         """
+        if self._is_task_owned:
+            await self._release_task_owned(force)
+            return
+
         if self.is_locked:
             self._context.lock_counter -= 1
 
@@ -314,12 +627,29 @@ class BaseAsyncFileLock(BaseFileLock, metaclass=AsyncFileLockMeta):
 
     def __del__(self) -> None:
         """Called when the lock object is deleted."""
-        with contextlib.suppress(RuntimeError):
+        if not hasattr(self, "_context"):
+            return
+        try:
             loop = self.loop or asyncio.get_running_loop()
-            if not loop.is_running():  # pragma: no cover
-                loop.run_until_complete(self.release(force=True))
-            else:
-                loop.create_task(self.release(force=True))
+        except RuntimeError:
+            loop = None
+        if loop is None or not loop.is_running():
+            if self._is_task_owned:
+                if self._context.lock_file_fd is not None:
+                    self._context.lock_file_fd = None
+                    with contextlib.suppress(BaseException):
+                        self._release()
+            elif loop is not None:
+                with contextlib.suppress(RuntimeError):
+                    loop.run_until_complete(self.release(force=True))
+            return
+        if self._is_task_owned:
+            # The owner may already be gone, so release the backend directly instead of going through the task
+            # ownership checks.
+            if self._context.lock_file_fd is not None:
+                self._track(loop.create_task(self._release_backend()))
+        else:
+            loop.create_task(self.release(force=True))
 
 
 class AsyncSoftFileLock(SoftFileLock, BaseAsyncFileLock):

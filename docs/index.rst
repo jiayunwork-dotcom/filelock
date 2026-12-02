@@ -191,8 +191,52 @@ cases.
 Asyncio support
 ---------------
 
-This library currently does not support asyncio. We'd recommend adding an asyncio variant though if someone can make a
-pull request for it, `see here <https://github.com/tox-dev/py-filelock/issues/99>`_.
+The :class:`AsyncFileLock <filelock.AsyncFileLock>` and :class:`AsyncSoftFileLock <filelock.AsyncSoftFileLock>` classes
+provide an asyncio compatible interface over the same lock files. Acquire them with ``await lock.acquire()``, use them
+as an async context manager (``async with lock:``) or combine both (``async with await lock.acquire():``). Use ``async
+with`` rather than ``with`` — the async locks reject ``with`` because it cannot await.
+
+By default an async lock is reentrant for every user of the instance: once acquired, another coroutine using the same
+instance is allowed straight in. This mirrors the threading behaviour but is rarely what you want when several tasks
+share one lock object, as the second task will not wait for the first one to finish writing.
+
+Pass ``task_owned=True`` to make the lock reentrant per asyncio task instead. The task that acquires the lock owns it;
+any other task keeps waiting until that task releases every level. ``task_owned`` is limited to a single event loop and
+cannot be combined with ``thread_local=True`` or ``is_singleton=True``:
+
+.. code-block:: python
+
+    from filelock import AsyncFileLock, Timeout
+
+    lock = AsyncFileLock("high_ground.txt.lock", task_owned=True)
+
+    async def writer():
+        async with lock:
+            # Reentrant within this task only; other tasks wait here.
+            async with lock:
+                ...
+        # The last level exited here, so another task may enter.
+
+    async def reader():
+        # ``blocking=False`` / ``timeout=0`` make exactly one attempt.
+        try:
+            async with await lock.acquire(timeout=1):
+                ...
+        except Timeout:
+            print("Another task is still writing.")
+
+A few rules apply to the task-owned mode:
+
+- ``is_locked`` reports whether the lock has a holder and ``lock_counter`` counts the successful acquisitions made by
+  the current holder.
+- Releasing when nobody holds the lock is a no-op. A task other than the holder cannot release it, even with
+  ``force=True`` — that raises :class:`RuntimeError`. The holder may release with ``force=True`` to drop every level.
+- Cancelling a waiter raises :class:`asyncio.CancelledError` immediately in that waiter and leaves the current holder
+  untouched. If a backend acquisition completes after the requester timed out or was cancelled, the backend lock is
+  handed straight back — the late acquisition is never treated as ownership and the next task on this instance still
+  waits.
+- Once the final release starts it runs to completion even if the releasing task is cancelled, so the next task on the
+  instance keeps waiting until the backend is actually free.
 
 FileLocks and threads
 ---------------------

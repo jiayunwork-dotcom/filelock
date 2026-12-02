@@ -1,5 +1,12 @@
 Changelog
 =========
+v3.20.0 (unreleased)
+--------------------
+- Add an opt-in ``task_owned`` mode to :class:`AsyncFileLock <filelock.AsyncFileLock>` and
+  :class:`AsyncSoftFileLock <filelock.AsyncSoftFileLock>`. When enabled the lock is reentrant only for the asyncio
+  task that acquired it, so other tasks sharing the same instance wait their turn instead of being let in as if the
+  acquisition were a nested one.
+
 v3.12.0 (2023-04-18)
 --------------------
 - Make the thread local behavior something the caller can enable/disable via a flag during the lock creation, it's on
